@@ -698,8 +698,42 @@ const applyTun = (cfg) => {
   };
 };
 
+// MESL 机场识别：其节点入口域名的 DNS 解析按解析器分流——公共 DNS 解析到已下线的旧
+// 入口（实测 TCP 不通），新入口只经机场自建 DoH 下发。所以命中识别时，代理服务器域名
+// 的解析必须整层换用机场 DoH：mihomo 里这一层是 dns.proxy-server-nameserver，且
+// nameserver / nameserver-policy 都盖不到它。多端点并发竞速取最快应答，公共 DoH 若
+// 仍在列表里会抢先返回旧入口 IP，故命中时是整体替换而不是追加。
+// 识别信号（任一命中）：① 节点 server 以 911-gt2-rs.com 结尾；② 订阅 dns 里的
+// nameserver 带 rlose.com DoH。②覆盖 provider 型订阅（节点不在 config.proxies 里）。
+const MESL_SERVER_SUFFIX = "911-gt2-rs.com";
+const MESL_DOH_SUFFIX = "rlose.com";
+
+// 识别不出时的兜底名单（当前订阅就是这两个端点；直连可达，无需经代理出站）
+const MESL_DOH_FALLBACK = [
+  "https://zone.rlose.com:39933/api-query",
+  "https://radar.rlose.com/api-query"
+];
+
+const isMeslProfile = (cfg = {}) => {
+  const hitMeslServer = (Array.isArray(cfg.proxies) ? cfg.proxies : []).some(
+    (p) => typeof p?.server === "string" && p.server.toLowerCase().endsWith(MESL_SERVER_SUFFIX)
+  );
+  const nameservers = cfg.dns && Array.isArray(cfg.dns.nameserver) ? cfg.dns.nameserver : [];
+  const hitMeslDoh = nameservers.some((ns) => String(ns).toLowerCase().includes(MESL_DOH_SUFFIX));
+  return hitMeslServer || hitMeslDoh;
+};
+
+// 订阅自带的 DoH 原样取用（保证机场换端点时跟随订阅更新）；#DIRECT 钉直连——
+// 恒定附加：DIRECT 是内置出站，订阅条目若自带 # 策略会被截断到裸 URL 再统一钉直连。
+const buildMeslProxyServerNameservers = (dns = {}) => {
+  const fromSub = (Array.isArray(dns.nameserver) ? dns.nameserver : [])
+    .map((ns) => String(ns).split("#")[0].trim())
+    .filter((ns) => ns.toLowerCase().includes(MESL_DOH_SUFFIX));
+  return uniq([...fromSub, ...MESL_DOH_FALLBACK]).map((ns) => `${ns}#DIRECT`);
+};
+
 // hasProxyGroups=false 表示这份配置没有任何节点（无 main/ai 组），DNS 里就不能再引用它们。
-const applyDns = (cfg, { hasProxyGroups = true } = {}) => {
+const applyDns = (cfg, { hasProxyGroups = true, isMesl = false } = {}) => {
   const dns = cfg.dns || {};
   const fakeIpFilterFromCfg = Array.isArray(dns["fake-ip-filter"]) ? dns["fake-ip-filter"] : [];
 
@@ -792,10 +826,14 @@ const applyDns = (cfg, { hasProxyGroups = true } = {}) => {
       ...criticalNameserverPolicy
     },
     nameserver: hasProxyGroups ? foreignDNS : directForeignDNS,
-    "proxy-server-nameserver": [
-      "https://doh.pub/dns-query#DIRECT",
-      "https://dns.alidns.com/dns-query#DIRECT"
-    ],
+    // 代理服务器域名的解析：MESL 命中时整层换机场自建 DoH（公共 DNS 拿到的是已下线的
+    // 旧入口 IP，全部节点超时的根因）；未命中保持公共 DoH 直连不变。
+    "proxy-server-nameserver": isMesl
+      ? buildMeslProxyServerNameservers(dns)
+      : [
+        "https://doh.pub/dns-query#DIRECT",
+        "https://dns.alidns.com/dns-query#DIRECT"
+      ],
     "direct-nameserver": chinaDNS
   };
 
@@ -875,6 +913,8 @@ function main(config) {
 
   // 无节点时把指向 main/ai/tg 的规则降级成 DIRECT：内核 parseRules 对不存在的目标直接
   // 报 "proxy [main] not found" 并拒绝整份配置，不会回退直连。
+  // MESL 识别要在 applyDns 消费订阅 DNS 之前做（provider 型订阅节点不在 proxies 里）。
+  const isMesl = isMeslProfile(config);
   config.rules = mergeRules(
     hasNodes ? STATIC_RULES : STATIC_RULES_NO_NODES,
     pickDirectRules(existingRules)
@@ -897,7 +937,7 @@ function main(config) {
   applyIPv6(config);
   applySniffer(config);
   applyTun(config);
-  applyDns(config, { hasProxyGroups: hasNodes });
+  applyDns(config, { hasProxyGroups: hasNodes, isMesl });
   applyProfile(config);
 
   return config;
