@@ -241,12 +241,85 @@ const mergeRules = (baseRules = [], extraRules = []) => {
   ]);
 };
 
-const pickDirectRules = (rules = []) =>
+const pickDirectRules = (rules = [], providerNames = null) =>
   rules.filter((rule) => {
     const r = String(rule || "").trim();
     if (!r || r.startsWith("#")) return false;
-    return /,DIRECT(?:,|$)/i.test(r);
+    if (!/,DIRECT(?:,|$)/i.test(r)) return false;
+    if (providerNames) {
+      return !includesMissingRuleSet(ruleSetNamesOfRule(r), providerNames);
+    }
+    return true;
   });
+
+// ====================
+// 2.5 订阅规则集引用清理
+// ====================
+// 订阅自带的 rule-providers 全部让位给脚本自己的规则集（见 main）。订阅里指向这些规则集的
+// 引用必须同步清掉：内核 parse 阶段遇到不存在的 rule-set 会直接报错并拒绝整份配置。
+const ruleSetNamesOfRule = (rule) => {
+  const parts = String(rule || "").trim().split(",");
+  if (parts.length < 3 || parts[0].trim().toUpperCase() !== "RULE-SET") return null;
+  return [parts[1].trim()];
+};
+
+const ruleSetNamesOfPrefixedItem = (item) => {
+  const text = String(item || "").trim();
+  if (!/^rule-set:/i.test(text)) return null;
+  return text
+    .slice(text.indexOf(":") + 1)
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+};
+
+const includesMissingRuleSet = (names, providerNames) =>
+  Array.isArray(names) && names.some((name) => !providerNames.has(name));
+
+const filterRuleSetList = (items, providerNames) =>
+  Array.isArray(items)
+    ? items.filter((item) => !includesMissingRuleSet(ruleSetNamesOfPrefixedItem(item), providerNames))
+    : items;
+
+const filterRuleSetPolicy = (policy, providerNames) => {
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) return policy;
+  return Object.fromEntries(
+    Object.entries(policy).filter(
+      ([key]) => !includesMissingRuleSet(ruleSetNamesOfPrefixedItem(key), providerNames)
+    )
+  );
+};
+
+const pruneSubscriptionRuleSetRefs = (cfg, providerNames) => {
+  if (cfg.dns && typeof cfg.dns === "object") {
+    if (cfg.dns["nameserver-policy"]) {
+      cfg.dns["nameserver-policy"] = filterRuleSetPolicy(
+        cfg.dns["nameserver-policy"],
+        providerNames
+      );
+    }
+    if (cfg.dns["proxy-server-nameserver-policy"]) {
+      cfg.dns["proxy-server-nameserver-policy"] = filterRuleSetPolicy(
+        cfg.dns["proxy-server-nameserver-policy"],
+        providerNames
+      );
+    }
+    if (Array.isArray(cfg.dns["fake-ip-filter"])) {
+      cfg.dns["fake-ip-filter"] = filterRuleSetList(
+        cfg.dns["fake-ip-filter"],
+        providerNames
+      );
+    }
+  }
+
+  if (cfg.sniffer && typeof cfg.sniffer === "object") {
+    for (const key of ["force-domain", "skip-domain", "skip-src-address", "skip-dst-address"]) {
+      if (Array.isArray(cfg.sniffer[key])) {
+        cfg.sniffer[key] = filterRuleSetList(cfg.sniffer[key], providerNames);
+      }
+    }
+  }
+};
 
 // ====================
 // 3. 规则集与固定规则
@@ -879,10 +952,26 @@ function main(config) {
   const providers = getProxyProviders(config);
   const existingRules = Array.isArray(config.rules) ? config.rules : [];
 
-  config["rule-providers"] = {
-    ...(config["rule-providers"] || {}),
-    ...buildRuleProviders()
-  };
+  // 订阅自带的 rule-providers 一律不保留：它们的 proxy 指向订阅自己的代理组，而下面的
+  // buildProxyGroups 会把代理组整段换掉（🌏 自动选择 等订阅组都不复存在）。若还把这些
+  // provider 合并进来，内核启动时逐个初始化都会因代理组不存在而失败，每次启动刷几十条
+  // `initial rule provider ... error` 弹窗。整体替换成脚本自己的规则集，并同步清掉订阅里
+  // 指向旧规则集的引用（规则 / DNS nameserver-policy / fake-ip-filter / 嗅探域名），
+  // 否则内核 parse 阶段报 `not found rule-set: ...` 直接拒绝整份配置。
+  const ruleProviders = buildRuleProviders();
+  const ruleProviderNames = new Set(Object.keys(ruleProviders));
+  config["rule-providers"] = ruleProviders;
+  pruneSubscriptionRuleSetRefs(config, ruleProviderNames);
+  if (config["sub-rules"] && typeof config["sub-rules"] === "object") {
+    for (const [name, rules] of Object.entries(config["sub-rules"])) {
+      if (!Array.isArray(rules)) continue;
+      config["sub-rules"][name] = rules.filter((rule) => {
+        const r = String(rule || "").trim();
+        if (!r || r.startsWith("#")) return false;
+        return !includesMissingRuleSet(ruleSetNamesOfRule(r), ruleProviderNames);
+      });
+    }
+  }
 
   makeProxyNamesUnique(originalProxies);
 
@@ -917,7 +1006,7 @@ function main(config) {
   const isMesl = isMeslProfile(config);
   config.rules = mergeRules(
     hasNodes ? STATIC_RULES : STATIC_RULES_NO_NODES,
-    pickDirectRules(existingRules)
+    pickDirectRules(existingRules, ruleProviderNames)
   );
 
   // 保留所有原始节点（包括被 CUSTOM_FILTER 过滤的）
